@@ -15,15 +15,16 @@ resolve_path() {
   printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
 }
 
+# -I keeps modules in the worker cwd (e.g. json.py) from shadowing the standard library.
 PYTHON_CMD=()
 find_python() {
   local check='import sys; sys.exit(sys.version_info[0] != 3)'
-  if python3 -c "$check" >/dev/null 2>&1; then
-    PYTHON_CMD=(python3)
-  elif python -c "$check" >/dev/null 2>&1; then
-    PYTHON_CMD=(python)
-  elif py -3 -c "$check" >/dev/null 2>&1; then
-    PYTHON_CMD=(py -3)
+  if python3 -I -c "$check" >/dev/null 2>&1; then
+    PYTHON_CMD=(python3 -I)
+  elif python -I -c "$check" >/dev/null 2>&1; then
+    PYTHON_CMD=(python -I)
+  elif py -3 -I -c "$check" >/dev/null 2>&1; then
+    PYTHON_CMD=(py -3 -I)
   fi
 }
 
@@ -251,7 +252,7 @@ PERMISSION_ARGS=(--dangerously-skip-permissions)
 if [[ "$READ_ONLY" -eq 1 ]]; then
   for arg in "${EXTRA_ARGS[@]}"; do
     case "${arg%%=*}" in
-      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--permission-mode|--tools|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--mcp-config)
+      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--permission-mode|--tools|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--mcp-config|--settings|--setting-sources|--plugin-dir|--plugin-url)
         echo "error: ${arg%%=*} cannot be combined with --read-only" >&2
         exit 2
         ;;
@@ -263,6 +264,7 @@ if [[ "$READ_ONLY" -eq 1 ]]; then
     --tools Read,Grep,Glob
     --allowedTools Read,Grep,Glob
     --disallowedTools Edit,Write,NotebookEdit,Bash
+    --settings '{"disableAllHooks":true}'
   )
 fi
 

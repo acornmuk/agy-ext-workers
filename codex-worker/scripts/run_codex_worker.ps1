@@ -182,6 +182,27 @@ if ('read-only', 'workspace-write', 'danger-full-access' -cnotcontains $Sandbox)
     Write-Stderr "error: invalid --sandbox value '$Sandbox' (expected: read-only|workspace-write|danger-full-access)"
     exit 2
 }
+if ($Sandbox -ceq 'read-only') {
+    $expectConfig = $false
+    foreach ($arg in $ExtraArgs) {
+        $config = if ($expectConfig) { $arg } else { '' }
+        $expectConfig = $false
+        if ($arg -cmatch '\A(-s|--dangerously-bypass-|(--sandbox|--full-auto|--yolo|--approve-for-me|--add-dir)(=|\z))') {
+            Write-Stderr "error: $($arg.Split('=')[0]) cannot be combined with --sandbox read-only"
+            exit 2
+        }
+        if ('-c', '--config' -ccontains $arg) {
+            $expectConfig = $true
+        } elseif ($arg -cmatch '\A(--config=|-c=?)') {
+            $config = $arg.Substring($Matches[0].Length)
+        }
+        $configKey = $config.Split('=')[0] -replace '[\s"'']', ''
+        if ($configKey -cmatch '\A(sandbox([._-]|\z)|approval_policy(\.|\z))') {
+            Write-Stderr "error: config override '$configKey' cannot be combined with --sandbox read-only"
+            exit 2
+        }
+    }
+}
 
 if ($env:CODEX_BIN) {
     $CodexBin = Find-WorkerCommand $env:CODEX_BIN
@@ -257,10 +278,10 @@ try {
     }
 
     if ($ResumeId) {
-        $cliArgs = @('exec', 'resume', '-m', $Model, '--ignore-user-config', '--disable', 'memories', '--disable', 'plugins')
+        $cliArgs = @('exec', 'resume', '-m', $Model, '--ignore-user-config', '--ignore-rules', '--disable', 'memories', '--disable', 'plugins')
         $cliArgs += '--effort', $Effort, '-c', 'approval_policy="never"', '-c', "sandbox_mode=`"$Sandbox`"", '--json'
     } else {
-        $cliArgs = @('exec', '-m', $Model, '-C', $Cwd, '--ignore-user-config', '--disable', 'memories', '--disable', 'plugins')
+        $cliArgs = @('exec', '-m', $Model, '-C', $Cwd, '--ignore-user-config', '--ignore-rules', '--disable', 'memories', '--disable', 'plugins')
         $cliArgs += '--no-read-memories', '--effort', $Effort, '-c', 'approval_policy="never"', '-s', $Sandbox
         if (-not $Persist) { $cliArgs += '--ephemeral' }
         $cliArgs += '--json'

@@ -174,7 +174,8 @@ if ($Effort -and 'low', 'medium', 'high', 'xhigh', 'max' -cnotcontains $Effort) 
 
 if ($ReadOnly) {
     $conflictFlags = '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--permission-mode', '--tools',
-        '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools', '--mcp-config'
+        '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools', '--mcp-config',
+        '--settings', '--setting-sources', '--plugin-dir', '--plugin-url'
     foreach ($arg in $ExtraArgs) {
         $name = $arg.Split('=')[0]
         if ($conflictFlags -ccontains $name) {
@@ -263,6 +264,7 @@ try {
     if ($ReadOnly) {
         $permissionArgs = @('--strict-mcp-config', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob')
         $permissionArgs += '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Edit,Write,NotebookEdit,Bash'
+        $permissionArgs += '--settings', '{"disableAllHooks":true}'
     }
     $settingSourcesArgs = @('--setting-sources', 'project,local')
     foreach ($arg in $ExtraArgs) {

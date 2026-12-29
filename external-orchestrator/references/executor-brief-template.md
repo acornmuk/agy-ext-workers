@@ -174,7 +174,7 @@ Assume the change is wrong and actively try to disprove it.
 - End with ONE line: `VERDICT: PASS` (no material defects), `VERDICT: FAIL` (at least one), or `VERDICT: INCONCLUSIVE` (state what is missing).
 ```
 
-Treat `INCONCLUSIVE` as not passed: supply the missing evidence and re-run the review.
+Treat a non-zero exit, a missing/invalid `VERDICT:`, or `INCONCLUSIVE` as not passed: fix the invocation or supply the missing evidence and re-run once in a fresh session (max 1 retry). If it still fails, stop Stage 3 without reverting code and note the uncompleted review in the Final Report (ask the user on auth/quota limits).
 
 ---
 
@@ -259,14 +259,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $opus --cwd "C:\path\to\work
 - **Raw log**: Both workers print `log=<path>` to stderr at launch. With `--compact`, stdout stays empty until exit, so on a timeout check-in read the last few lines of that file for progress.
 - **Live watch (Opus)**:
   ```bash
-  tail -f "${TMPDIR:-/tmp}"/opus-worker-*.jsonl | jq -r --unbuffered 'select(.type == "assistant" or .type == "tool_use" or .type == "result")'
+  tail -n +1 -f "$(ls -t "${TMPDIR:-/tmp}"/opus-worker-*.jsonl | head -n 1)" | jq -R --unbuffered 'fromjson? | select(.type == "assistant" or .type == "result")'
   ```
   ```powershell
   Get-Content (Get-ChildItem "$env:TEMP\opus-worker-*.jsonl" | Sort-Object LastWriteTime | Select-Object -Last 1).FullName -Wait -Encoding UTF8
   ```
 - **Live watch (Codex)**:
   ```bash
-  tail -f "${TMPDIR:-/tmp}"/codex-worker-*.jsonl | jq -r --unbuffered 'select(.type == "item.completed" or .type == "turn.completed" or .type == "error")'
+  tail -n +1 -f "$(ls -t "${TMPDIR:-/tmp}"/codex-worker-*.jsonl | head -n 1)" | jq -R --unbuffered 'fromjson? | select(.type == "item.completed" or .type == "turn.completed" or .type == "turn.failed" or .type == "error")'
   ```
   ```powershell
   Get-Content (Get-ChildItem "$env:TEMP\codex-worker-*.jsonl" | Sort-Object LastWriteTime | Select-Object -Last 1).FullName -Wait -Encoding UTF8

@@ -70,6 +70,12 @@ Override paths with `OPUS_WORKER_SCRIPT` / `CODEX_WORKER_SCRIPT` if set; default
   ```
 - **Windows (PowerShell 5.1/7+)**: Write UTF-8 (no BOM) to a temp file and pass `--prompt-file` to `run_opus_worker.ps1` (or `run_codex_worker.ps1`) with matching flags, including `--compact`.
 - **Follow-up turns**: Add `--resume "<session_id>"` (for Codex, pass `--persist` on Turn 1 and replace it with `--resume "<session_id>"` on follow-up turns).
+- **Pre-turn snapshot**: Phase 4 judges each turn against the worktree as it was just before that turn's dispatch. For Turn 1 this is the Turn-0 baseline. Before any later turn (resumed or fresh) on an already-modified worktree, record all three without touching the worktree, and keep the output:
+  - `git status --short`
+  - `git stash create` — the printed hash is `PRE_STASH`; empty means no tracked file is dirty, so use `HEAD`.
+  - `git ls-files --others --exclude-standard`, then the same list piped to `git hash-object -w --stdin-paths` — content hashes in list order (restore a file with `git cat-file blob <hash>`).
+
+  On an unborn repo, copy the current files instead, as in Phase 1. This snapshot never replaces the Turn-0 baseline.
 - **`--compact` (default here)**: stdout carries only the worker's final answer (head 1/3 + tail 2/3 when over `--max-chars`, default `12000`). The full raw JSONL stays in the file shown as `log=<path>` on stderr; open it only when the summary is not enough.
 
 ### Mandatory Execution Rules
@@ -87,8 +93,9 @@ Override paths with `OPUS_WORKER_SCRIPT` / `CODEX_WORKER_SCRIPT` if set; default
 Never accept a completion claim without proof. Enter Stage 1 only when the worker exited with **code 0** AND reported `STATUS: DONE` or `STATUS: DONE_WITH_CONCERNS`; a non-zero exit, a missing/invalid `STATUS:` line, or any other status goes straight to Phase 4. Run the stages in order; any failure is a Review **FAIL**.
 
 ### Stage 1 — Deterministic Verification Gate
-- Independently execute the task's `Final check` command locally and observe **exit code 0** before any PASS. Worker-reported output never substitutes for this run.
-- A non-zero exit code is an automatic Review **FAIL**.
+- Independently execute the task's `Final check` command locally and observe **exit code 0** before any PASS (sole exception: pre-existing failures, below). Worker-reported output never substitutes for this run.
+- Any new or unverified failure is an automatic Review **FAIL**.
+- **Pre-existing failures**: If the failures look pre-existing, run the same command on the unmodified baseline (a temporary `git worktree` at `${BASE_STASH:-HEAD}`, or a recorded baseline run). Pass only when every failure reproduces there and no new ones appear, and list them in the Final Report.
 - Strictly docs-only tasks with no runnable test/lint command: mark the `Final check` **N/A** explicitly and run a deterministic syntax/consistency check instead (e.g. `git diff --check`, balanced code fences, valid links).
 
 ### Stage 2 — Spec & Diff Review
@@ -109,6 +116,8 @@ Use for high-risk tasks (security/auth, concurrency, complex algorithms, large m
 
 - The reviewer has no write access and must actively try to **disprove** the change: spec/contract violations, edge cases, regressions, false assumptions.
 - Check each finding against the code. Any material defect is a Review **FAIL**; note non-material findings in the final report.
+- Route the reviewer only by its `VERDICT:` line, never by the Phase 4 `STATUS:` table. A reviewer failure is not a Review **FAIL** and never reverts implementation edits.
+- On a non-zero exit, a missing/invalid `VERDICT:`, or `VERDICT: INCONCLUSIVE`, fix the invocation or supply the missing evidence and re-run once in a fresh session (max 1 retry). If it still fails, stop Stage 3 and note the uncompleted review in the Final Report (ask the user on auth/quota limits).
 
 ---
 
@@ -118,8 +127,8 @@ Check the exit code first, then match the first applicable row top to bottom.
 
 | Outcome | AGY Action | Session Strategy |
 | --- | --- | --- |
-| Non-zero exit, no worktree changes (sync/argument/binary/auth failure), even when `STATUS:` and `session_id` are absent | Read stderr and fix the invocation; ask the user on auth/quota or a Stop Boundary | **Fresh session** (Template 1) |
-| Non-zero exit with partial edits, or exit 0 with a missing/invalid `STATUS:` line | Inspect stderr, raw `log=<path>`, `git status --short`, and `git diff HEAD`; keep or revert partial edits; treat as `BLOCKED` / `REPLAN_REQUIRED` | **Fresh session + Template 3** (never `--resume`) |
+| Non-zero exit, no worktree changes this turn (sync/argument/binary/auth failure), even when `STATUS:` and `session_id` are absent | Read stderr and fix the invocation; ask the user on auth/quota or a Stop Boundary | **Fresh session** (Template 1; Template 3 if earlier turns left edits) |
+| Non-zero exit with partial edits this turn, or exit 0 with a missing/invalid `STATUS:` line | Inspect stderr, raw `log=<path>`, `git status --short`, and `git diff HEAD`; keep or revert partial edits; treat as `BLOCKED` / `REPLAN_REQUIRED` | **Fresh session + Template 3** (never `--resume`) |
 | A row below calls for `--resume` but no `session_id` was captured | Send the same fix or answer as an evidence-only handoff | **Fresh session + Template 3** |
 | `STATUS: DONE` + Review **PASS** | Advance to next task or finish | **Fresh session** (Template 1) for next independent task |
 | `STATUS: DONE_WITH_CONCERNS` | Inspect concerns in Phase 3; patch if material, note if benign | If a fix is needed, route as Review **FAIL** |
@@ -129,7 +138,7 @@ Check the exit code first, then match the first applicable row top to bottom.
 | `STATUS: BLOCKED` / `REPLAN_REQUIRED` | Diagnose logs and repair the plan | **Fresh session + Template 3** (optionally switch Opus ↔ Codex) |
 
 - **`--resume <session_id>`**: ONLY for the 1st minor review fix (1–2 localized defects on a sound approach), `NEEDS_CONTEXT` answers, or minor clarifications — and only while the context is clean, the last run exited 0 with a valid `STATUS:` line, and its `session_id` was captured. Otherwise use a fresh session.
-- **Partial edits**: "Worktree changes" means changes since the Turn-0 baseline. When reverting, undo only the worker's edits; restore files that were dirty at Turn 0 from the baseline, never from `HEAD`. State in Template 3 whether the partial edits were kept or reverted.
+- **Partial edits**: In Rows 1–2, "worktree changes" means changes the current turn introduced since its pre-turn snapshot (Phase 2; on Turn 1 it is the Turn-0 baseline, so `PRE_STASH` is `BASE_STASH`). Detect them with `git diff "${PRE_STASH:-HEAD}"`, `git status --short`, and the untracked list and hashes; edits kept from earlier turns do not count. When reverting a turn, restore only that turn's edits from its pre-turn snapshot. Keep the Turn-0 baseline for the Phase 3 full-task diff and a full-task rollback, which undoes only the worker's edits. Never restore files that were dirty at Turn 0 from `HEAD`. State in Template 3 whether the partial edits were kept or reverted.
 - **Fresh Session + Evidence-Only Handoff (Template 3)**: Mandatory on the 2nd review-fix round, `BLOCKED` / `REPLAN_REQUIRED` approach pivots, a non-zero exit with partial edits, an exit-0 run with a missing/invalid `STATUS:` line, a missing `session_id` when a row calls for `--resume`, polluted context, or a backend switch (`Opus <-> Codex`). Hand over evidence only; never dump full prior transcripts.
 - **Circuit Breaker**: At most **2 review-fix rounds** and **2 re-plan rounds** per task. On hitting either limit, stop and report completed work, failing evidence, attempts made, and concrete next options.
 

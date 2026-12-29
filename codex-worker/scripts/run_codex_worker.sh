@@ -15,15 +15,16 @@ resolve_path() {
   printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
 }
 
+# -I keeps modules in the worker cwd (e.g. json.py) from shadowing the standard library.
 PYTHON_CMD=()
 find_python() {
   local check='import sys; sys.exit(sys.version_info[0] != 3)'
-  if python3 -c "$check" >/dev/null 2>&1; then
-    PYTHON_CMD=(python3)
-  elif python -c "$check" >/dev/null 2>&1; then
-    PYTHON_CMD=(python)
-  elif py -3 -c "$check" >/dev/null 2>&1; then
-    PYTHON_CMD=(py -3)
+  if python3 -I -c "$check" >/dev/null 2>&1; then
+    PYTHON_CMD=(python3 -I)
+  elif python -I -c "$check" >/dev/null 2>&1; then
+    PYTHON_CMD=(python -I)
+  elif py -3 -I -c "$check" >/dev/null 2>&1; then
+    PYTHON_CMD=(py -3 -I)
   fi
 }
 
@@ -250,6 +251,32 @@ case "$SANDBOX" in
     ;;
 esac
 
+if [[ "$SANDBOX" == "read-only" ]]; then
+  EXPECT_CONFIG=0
+  for arg in "${EXTRA_ARGS[@]}"; do
+    CONFIG=""
+    if [[ "$EXPECT_CONFIG" -eq 1 ]]; then
+      CONFIG="$arg"
+    fi
+    EXPECT_CONFIG=0
+    case "$arg" in
+      -s*|--sandbox|--sandbox=*|--dangerously-bypass-*|--full-auto|--yolo|--approve-for-me|--add-dir|--add-dir=*)
+        echo "error: ${arg%%=*} cannot be combined with --sandbox read-only" >&2
+        exit 2
+        ;;
+      -c|--config) EXPECT_CONFIG=1 ;;
+      --config=*) CONFIG="${arg#--config=}" ;;
+      -c*) CONFIG="${arg#-c}"; CONFIG="${CONFIG#=}" ;;
+    esac
+    CONFIG_KEY="${CONFIG%%=*}"
+    CONFIG_KEY="${CONFIG_KEY//[[:space:]\"\']/}"
+    if [[ "$CONFIG_KEY" =~ ^(sandbox([._-]|$)|approval_policy([.]|$)) ]]; then
+      echo "error: config override '${CONFIG_KEY}' cannot be combined with --sandbox read-only" >&2
+      exit 2
+    fi
+  done
+fi
+
 if [[ ! -x "$CODEX_BIN" ]]; then
   echo "error: codex binary not found or not executable: ${CODEX_BIN}" >&2
   exit 127
@@ -311,6 +338,7 @@ if [[ -n "$RESUME_ID" ]]; then
     "$CODEX_BIN" exec resume
     -m "$MODEL"
     --ignore-user-config
+    --ignore-rules
     --disable memories
     --disable plugins
     --effort "$EFFORT"
@@ -328,6 +356,7 @@ else
     -m "$MODEL"
     -C "$CWD"
     --ignore-user-config
+    --ignore-rules
     --disable memories
     --disable plugins
     --no-read-memories
