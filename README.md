@@ -1,6 +1,6 @@
 # Custom Antigravity Skills
 
-개인 커스텀 Antigravity 스킬을 Git으로 통합 관리하는 저장소예요.
+개인 커스텀 Antigravity 스킬을 Git으로 통합 관리하는 저장소예요. Ubuntu(bash)와 Windows(PowerShell 5.1 / 7+)를 모두 지원해요.
 
 ## 포함된 스킬
 
@@ -9,25 +9,55 @@
 - `external-swarm`: AGY 조율 및 보드/UI를 유지하면서 외부 Claude Code Opus worker에 코딩 작업을 위임하는 하이브리드 swarm 스킬
 - `codex-worker`: 로컬 Codex CLI(`codex exec`)에 작업을 위임하는 스킬
 
-## 설치 및 심볼릭 링크 연결
+## 저장소 구조
+
+```text
+.
+├── install.sh / install.ps1        # Ubuntu / Windows 설치 스크립트
+├── bin/claude-worker               # worker 규칙을 주입하는 claude 래퍼 (bash)
+├── shared/worker-rules.md          # 공용 worker 규칙 원본
+├── opus-worker/scripts/            # run_opus_worker.sh / .ps1
+├── codex-worker/scripts/           # run_codex_worker.sh / .ps1
+├── external-orchestrator/
+└── external-swarm/
+```
+
+## 설치: Ubuntu
 
 ```bash
-chmod +x ./install.sh
 ./install.sh
 ```
 
-기본 대상 경로는 `~/.gemini/config/skills`이며, 필요하면 `GEMINI_SKILLS_DIR` 환경 변수로 바꿀 수 있어요.
+| 원본 | 링크 위치 |
+| --- | --- |
+| 스킬 4개 | `~/.gemini/config/skills/<skill>` |
+| `shared/worker-rules.md` | `~/.claude/worker-rules.md`, `~/.codex/worker-rules.md` |
+| `bin/claude-worker` | `~/.local/bin/claude-worker` |
 
-```bash
-GEMINI_SKILLS_DIR=/path/to/skills ./install.sh
+- `--backup`: 내용이 다른 기존 파일/디렉터리를 `<대상>.bak.<YYYYMMDD_HHMMSS>`로 옮긴 뒤 링크해요.
+- `--skills-only`: 스킬 4개만 링크해요.
+- `GEMINI_SKILLS_DIR`, `LOCAL_BIN_DIR` 환경 변수로 대상 경로를 바꿀 수 있어요.
+
+기존 심볼릭 링크와 내용이 같은 파일은 새 링크로 교체해요. 내용이 다른 파일은 `--backup`이 없으면 경고만 출력하고 건너뛰어요. 예전 `~/.local/bin/claude-worker`를 쓰고 있었다면 `./install.sh --backup`으로 교체하세요.
+
+## 설치: Windows
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-이미 심볼릭 링크가 아닌 일반 파일/디렉터리가 존재하면 덮어쓰지 않고 경고만 출력한 뒤 건너뛰어요.
+- 스킬은 Directory Junction으로 연결하므로 관리자 권한이나 개발자 모드가 필요 없어요.
+- `worker-rules.md`는 심볼릭 링크를 먼저 시도하고, 권한이 없으면 복사해요. 복사된 경우에는 원본을 수정한 뒤 `-Backup`으로 다시 설치하세요.
+- 옵션은 `-SkillsDir <경로>`, `-Backup`, `-SkillsOnly`예요.
+- `bin/claude-worker`는 bash 전용이라 설치하지 않아요. `run_opus_worker.ps1`이 `claude`를 직접 찾아 규칙을 주입해요.
+- 한글이 포함된 작업 지시는 stdin 대신 UTF-8 파일과 `--prompt-file`로 전달하세요.
 
-## 저장소 외부 연관 파일
+## worker 규칙 탐색 순서
 
-아래 로컬 파일들은 이 저장소에는 포함되어 있지 않고 각 홈 디렉터리에 별도로 위치해 있어요.
+1. `CLAUDE_WORKER_RULES` / `CODEX_WORKER_RULES` 환경 변수 (설정하면 이 경로만 사용)
+2. `~/.claude/worker-rules.md` / `~/.codex/worker-rules.md`
+3. 저장소의 `shared/worker-rules.md`
 
-- `~/.claude/worker-rules.md`
-- `~/.codex/worker-rules.md`
-- `~/.local/bin/claude-worker`
+## 줄바꿈 (`.gitattributes`)
+
+`*.sh`와 `bin/claude-worker`는 Windows에서 clone해도 항상 LF로, `*.ps1`은 CRLF로 체크아웃돼요.

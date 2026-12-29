@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_path() {
+  local path="$1" target
+  if target="$(readlink -f "$path" 2>/dev/null)" && [[ -n "$target" ]]; then
+    printf '%s\n' "$target"
+    return
+  fi
+  while [[ -L "$path" ]]; do
+    target="$(readlink "$path")"
+    [[ "$target" == /* ]] || target="$(dirname "$path")/${target}"
+    path="$target"
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
+}
+
+REPO_ROOT="$(dirname "$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")")"
+
+if [[ -n "${CLAUDE_WORKER_RULES:-}" ]]; then
+  RULES_FILE="$CLAUDE_WORKER_RULES"
+elif [[ -f "${HOME}/.claude/worker-rules.md" ]]; then
+  RULES_FILE="${HOME}/.claude/worker-rules.md"
+else
+  RULES_FILE="${REPO_ROOT}/shared/worker-rules.md"
+fi
+
+CLAUDE_BIN="${CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "${HOME}/.local/bin/claude")}"
+if ! command -v "$CLAUDE_BIN" >/dev/null 2>&1; then
+  echo "error: claude binary not found: ${CLAUDE_BIN}" >&2
+  exit 127
+fi
+
+SETTING_SOURCES_ARGS=(--setting-sources project,local)
+for arg in "$@"; do
+  case "${arg%%=*}" in
+    --setting-sources)
+      SETTING_SOURCES_ARGS=()
+      break
+      ;;
+  esac
+done
+
+if [[ -f "$RULES_FILE" ]]; then
+  exec "$CLAUDE_BIN" "${SETTING_SOURCES_ARGS[@]}" --append-system-prompt "$(cat "$RULES_FILE")" "$@"
+else
+  exec "$CLAUDE_BIN" "${SETTING_SOURCES_ARGS[@]}" "$@"
+fi

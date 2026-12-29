@@ -3,144 +3,137 @@ name: external-orchestrator
 description: >-
   Single-thread Planner-Executor orchestration: AGY plans, verifies, and
   re-plans while delegating bounded implementation steps to external CLI
-  executors (Claude Opus 5.6 default; Codex Astra 6.3 optional) with --resume
-  multi-turn handoffs and zero-token waiting.
+  executors (Claude Opus default; Codex optional) with --resume or evidence-only
+  handoffs and zero-token waiting.
 disable-model-invocation: true
 ---
 
 # External Orchestrator (AGY Planner + External CLI Executor)
 
-Coordinate a **single-thread Planner–Executor loop** modeled on Google Antigravity's Orchestrator pattern: **AGY** owns read-only exploration, planning, verification, and re-planning, while an **external CLI worker** (`Opus 5.6` by default, `Codex Astra 6.3` on request or fallback) executes bounded implementation packets.
+Run a single-thread Planner–Executor loop: **AGY** explores read-only, plans, reviews diffs/tests, and repairs plans on friction, while an **external CLI worker** (`run_opus_worker` by default; `run_codex_worker` on request or fallback) implements bounded packets.
 
-## Core Role Separation
-- **AGY (Planner & Verifier)**:
-  - Explores the codebase read-only, settles design decisions, defines Goal-Backward acceptance criteria, writes compact **Decision-complete** task packets, inspects `git diff` and test outputs, and repairs plans on friction.
-  - **Do not implement code edits directly** when executing a delegated task; keep your own context clean for planning, verification, and rulings.
-- **External Executor (`Opus 5.6` / `Codex Astra 6.3`)**:
-  - Reads target files directly from the worktree, implements only the bounded scope, runs focused and full verification checks, self-reviews its diff, and exits with a structured 4-state report.
-  - **Never spawns internal subagents or reviewers** (verification belongs to AGY).
-  - **Never runs `git commit` or `git push`** unless the user explicitly requested it.
+## Role Separation
+- **AGY (Planner & Verifier)**: Read-only exploration, architectural decisions, acceptance criteria, packet drafting, diff/test verification, and re-planning. Delegate code edits to the external executor rather than editing implementation files directly.
+- **External Executor**: Reads the worktree directly, implements only the assigned scope, runs verification commands, self-reviews its diff, and exits with a 4-state status report. Never spawns internal subagents/reviewers and never runs `git commit` or `git push` unless explicitly instructed.
 
 ---
 
 ## Phase 0 — Direct Answer Gate
-If the user's request requires **no file edits** (pure Q&A, code explanation, read-only architecture/code review), answer directly as AGY Planner without launching any external worker.
+If the request needs no file edits (Q&A, explanations, read-only review), answer directly without launching a worker.
 
 ---
 
-## Phase 1 — Read-Only Exploration & Blueprint
-Before dispatching Turn 1:
-1. Explore target files, symbols, dependencies, and existing test commands in **read-only** mode.
-2. Produce a concise blueprint:
-   - **Goal-Backward Acceptance Criteria**: observable outcomes that prove completion.
-   - **Architectural Rulings**: resolve minor ambiguities upfront (*rulings, not stalls*).
-   - **Step Partitioning**: keep tightly coupled edits in one packet; split cleanly separable phases into sequential tasks.
-   - **Verification Commands**: focused check + full check.
-   - **Explicit `Re-plan if` Triggers**: conditions that force immediate escalation back to AGY.
-3. **4 Stop Boundaries** — pause and ask the user **only** if a step involves:
-   1. Irreversible or destructive operations (data deletion, destructive overwrites, schema drops/migrations).
-   2. Security, authentication, permission, or secret-handling boundary changes.
-   3. External side effects (`git push`, shared branch merge, release/publish, external write APIs).
-   4. Contradictory or underspecified requirements where every path forward is guesswork.
+## Phase 1 — Fast Preflight & Plan (1–2 turns max)
+Before Turn 1, keep exploration strictly lightweight — the external executor reads the worktree directly:
+1. **Batched Preflight + Turn-0 Snapshot (1 shell call, a few seconds)** — combine these into a single command:
+   - Workspace exists, current branch, and `git status --short` (if pre-existing uncommitted changes exist, record them in the snapshot to leave alone; stop only on an unexpected conflict with target files).
+   - Toolchain and test-runner availability (`command -v` / `--version` only — **never** run builds, test collection, or test suites during preflight).
+   - Key directory layout (10–20 lines max for the Turn-0 snapshot).
+   - **Baseline (only when uncommitted changes exist)** — capture it before Turn 1 without touching the worktree, and keep it for every turn of the task:
+     - Tracked: `BASE_STASH=$(git stash create)`, which saves both the index and the worktree. Record the printed hash, since shell variables do not persist between calls; it is empty only when no tracked file is dirty.
+     - Untracked: save the `git ls-files --others --exclude-standard` list. `git stash create` skips untracked files, so also copy any untracked target the worker will edit to a temp directory outside the repo.
+     - Unborn repo (no commits yet): skip `git stash create` and every `HEAD` diff; copy the existing target files as snapshots and compare against those instead.
+
+   Stop before calling a worker only if the workspace or required toolchain is actually missing/broken. Never discard existing changes.
+2. **Shallow Inspection (in parallel with Step 1 when targets are known)** — locate only the target file paths, key symbol names, and verification command. Do **not** deep-read whole files or chase long call chains that the executor will read directly; dispatch Turn 1 as soon as scope and acceptance criteria are clear.
+3. Draft a concise plan:
+   - **Acceptance Criteria**: Observable outcomes that prove completion.
+   - **Decisions**: Settle minor ambiguities upfront and record them in the packet.
+   - **Step Partitioning**: Split only where Phase 3 review could accept one task and reject its neighbor. Each packet must end with an independently testable result and fit comfortably in a single executor turn.
+   - **Verification**: Focused check for iteration + one `Final check` command that AGY can re-run locally in Phase 3.
+   - **Re-plan Triggers**: Conditions that require the executor to stop and escalate back to AGY.
+4. **Stop Boundaries** — pause and ask the user only when a step involves:
+   1. Irreversible or destructive operations (deletions, overwrites, schema migrations).
+   2. Security, auth, permission, or secret boundaries.
+   3. External side effects (`git push`, shared-branch merge, release/publish, external writes).
+   4. Contradictory or underspecified requirements where moving forward requires guessing.
 
 ---
 
 ## Phase 2 — Executor Dispatch (`run_command`)
 
-Read `references/executor-brief-template.md` (relative to this skill directory) and construct a **Bounded Task Packet** in **English by default** (explicitly instruct Korean UI strings, comments, or docs when required). Keep it **decision-complete, not source-complete**: pass file paths, symbol names, and settled rulings rather than pasting entire files.
+Read `references/executor-brief-template.md` (relative to this skill directory) before writing any packet. Write packets in English by default (if non-English UI strings, comments, or docs are required, state the target language explicitly). Pass file paths, symbol names, and settled decisions so the executor reads the worktree directly.
 
-### Backend & Effort Selection
-- **Default**: **Claude Opus 5.6** via `run_opus_worker.sh`
-  - `--effort medium` (default for well-specified work), `--effort high` (complex multi-file logic/debugging), `--effort xhigh` (deep algorithmic/concurrency issues).
-- **Optional / Fallback**: **Codex Astra 6.3** via `run_codex_worker.sh` (when requested by the user, or offered as cross-check/fallback if Opus hits limits or stalls)
-  - Always pass `--persist` on Turn 1 so the thread can be resumed; pass `--effort medium` (default) / `high` / `xhigh`.
+### Backend & Effort
+- **Default — Claude Opus** (`run_opus_worker.sh` / `.ps1`): `--effort medium` (default), `high` (complex multi-file logic/debugging), `xhigh` (deep algorithmic/concurrency work).
+- **Optional / Fallback — Codex** (`run_codex_worker.sh` / `.ps1`): Use when requested or when Opus stalls/hits limits. Pass `--persist` on Turn 1 so follow-up turns can resume; `--effort medium` (default), `high`, or `xhigh`.
 
-### Invocation Commands
-Use `OPUS_WORKER_SCRIPT` / `CODEX_WORKER_SCRIPT` overrides if set; otherwise resolve sibling skill scripts under `${HOME}/.gemini/config/skills/`:
+### Invocation Pattern
+Override paths with `OPUS_WORKER_SCRIPT` / `CODEX_WORKER_SCRIPT` if set; default sibling paths live under `${HOME}/.gemini/config/skills/` (full per-backend and `--resume` examples are in `references/executor-brief-template.md`).
 
-**Opus 5.6 — Turn 1 (Fresh Session)**
-```bash
-"${OPUS_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/opus-worker/scripts/run_opus_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
-  --effort medium <<'EOF'
-<bounded task packet>
-EOF
-```
-
-**Opus 5.6 — Follow-up Turn (`--resume`)**
-```bash
-"${OPUS_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/opus-worker/scripts/run_opus_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
-  --effort medium \
-  --resume "<session_id>" <<'EOF'
-<resume follow-up packet>
-EOF
-```
-
-**Codex Astra 6.3 — Turn 1 (`--persist` Fresh Session)**
-```bash
-"${CODEX_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/codex-worker/scripts/run_codex_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
-  --effort medium \
-  --persist <<'EOF'
-<bounded task packet>
-EOF
-```
-
-**Codex Astra 6.3 — Follow-up Turn (`--resume`)**
-```bash
-"${CODEX_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/codex-worker/scripts/run_codex_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
-  --effort medium \
-  --resume "<session_id>" <<'EOF'
-<resume follow-up packet>
-EOF
-```
+- **Linux/macOS**:
+  ```bash
+  "${OPUS_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/opus-worker/scripts/run_opus_worker.sh}" \
+    --cwd "/absolute/path/to/workspace" --effort medium --compact <<'EOF'
+  <bounded task packet>
+  EOF
+  ```
+- **Windows (PowerShell 5.1/7+)**: Write UTF-8 (no BOM) to a temp file and pass `--prompt-file` to `run_opus_worker.ps1` (or `run_codex_worker.ps1`) with matching flags, including `--compact`.
+- **Follow-up turns**: Add `--resume "<session_id>"` (for Codex, pass `--persist` on Turn 1 and replace it with `--resume "<session_id>"` on follow-up turns).
+- **`--compact` (default here)**: stdout carries only the worker's final answer (head 1/3 + tail 2/3 when over `--max-chars`, default `12000`). The full raw JSONL stays in the file shown as `log=<path>` on stderr; open it only when the summary is not enough.
 
 ### Mandatory Execution Rules
-- `run_command` parameters: `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 300`.
-- **No polling**: After launching, end your turn with no more tool calls and wait for the completion notification (**0-token wait**).
-- **Check-in on timeout only**: Only if `NotificationTimeoutSeconds` fires, call `manage_task(status)` once, summarize progress briefly, and keep waiting.
+- `run_command` params: `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 300`.
+- **No polling (background task ID only)**: When `run_command` returns a background task ID, end your turn with no more tool calls and wait for the completion notification (0-token wait).
+- **Synchronous exit**: If `run_command` exits within 500ms instead of returning a task ID, no notification will arrive; inspect the exit code, stderr, and output immediately. Enter Phase 3 on exit 0 with `STATUS: DONE` or `STATUS: DONE_WITH_CONCERNS`; go to Phase 4 on a non-zero exit (e.g. invalid flags, missing binary, fast auth/API failure) or any other/missing status.
+- **Check-in on timeout only**: If `NotificationTimeoutSeconds` fires, call `manage_task(status)` once, summarize progress briefly, and keep waiting. With `--compact`, stdout stays empty until exit, so read the last few lines of `log=<path>` for progress.
 - **Never kill or duplicate**: Never kill a running worker or spawn a duplicate on the same files without explicit user approval.
-- Record the `[opus-worker] session_id=<id>` or `[codex-worker] session_id=<id>` printed to stderr upon completion.
+- Record `[opus-worker] session_id=<id>` or `[codex-worker] session_id=<id>` printed to stderr on exit.
 
 ---
 
-## Phase 3 — Two-Stage Review (AGY Planner)
+## Phase 3 — Gated Review (AGY)
 
-Never accept a worker's completion claim on faith. When the executor exits with `STATUS: DONE` or `STATUS: DONE_WITH_CONCERNS`, verify directly in two stages:
+Never accept a completion claim without proof. Enter Stage 1 only when the worker exited with **code 0** AND reported `STATUS: DONE` or `STATUS: DONE_WITH_CONCERNS`; a non-zero exit, a missing/invalid `STATUS:` line, or any other status goes straight to Phase 4. Run the stages in order; any failure is a Review **FAIL**.
 
-1. **Stage 1 — Spec & Proof Verification (Goal-Backward)**
-   - Check every Acceptance Criterion from Phase 1.
-   - Verify concrete build/test command outputs from the worker log; if evidence is missing, partial, or suspicious, run the verification command yourself.
-2. **Stage 2 — Diff & Quality Audit**
-   - Run `git status --short` and inspect `git diff` across changed files.
-   - Check for out-of-scope edits, accidental refactors, unhandled edge cases, hardcoded workarounds, or leftover debug code.
+### Stage 1 — Deterministic Verification Gate
+- Independently execute the task's `Final check` command locally and observe **exit code 0** before any PASS. Worker-reported output never substitutes for this run.
+- A non-zero exit code is an automatic Review **FAIL**.
+- Strictly docs-only tasks with no runnable test/lint command: mark the `Final check` **N/A** explicitly and run a deterministic syntax/consistency check instead (e.g. `git diff --check`, balanced code fences, valid links).
 
----
+### Stage 2 — Spec & Diff Review
+- **Spec**: Verify every Acceptance Criterion against the code and observed outputs.
+- **Diff**: Inspect `git status --short` and `git diff HEAD` (staged and unstaged), and read every newly created untracked file in full (`git ls-files --others --exclude-standard` vs the Turn-0 list). Look for out-of-scope edits, unintended refactors, unhandled edge cases, or leftover debug code.
+- **Dirty at Turn 0**: Isolate the worker's edits and verify that pre-existing uncommitted changes were untouched (set `BASE_STASH` to the recorded hash first):
+  - Tracked files: `git diff "${BASE_STASH:-HEAD}"`.
+  - Staged contents: `git diff --cached "${BASE_STASH}^2"` (parent 2 is the saved index) when `BASE_STASH` is non-empty, otherwise `git diff --cached HEAD`. Any output is an index change made after Turn 0.
+  - Untracked targets: compare with their baseline copies.
 
-## Phase 4 — Status Routing, Session Strategy & Circuit Breaker
+### Stage 3 — Cross-Model Read-Only Adversarial Review (optional)
+Use for high-risk tasks (security/auth, concurrency, complex algorithms, large multi-file refactors) or on user request. Send **Template 4** to the *other* model in a fresh session:
 
-Route based on the executor's exit status and your Phase 3 review:
-
-| Executor Status / Review Outcome | AGY Action | Session Strategy |
+| Implemented by | Reviewer | Flags |
 | --- | --- | --- |
-| `STATUS: DONE` + Review **PASS** | Advance to next task or deliver final report | **Fresh Session** for next independent task |
-| `STATUS: DONE_WITH_CONCERNS` | Inspect concerns carefully in Phase 3; patch if material, note if benign | `--resume <session_id>` if fix needed |
-| Review **FAIL** (spec gap or diff defect) | Send exact defects, file/line pointers, and required proof | **`--resume <session_id>`** (keeps warm context & cache) |
-| `STATUS: NEEDS_CONTEXT` | Supply missing facts or make an architectural ruling (ask user only on Stop Boundary) | **`--resume <session_id>`** |
-| `STATUS: BLOCKED` / `REPLAN_REQUIRED` | Inspect state & error logs, repair the plan | `--resume` for minor pivot; **Fresh Session** (or switch Opus ↔ Codex) if context is polluted or approach changes fundamentally |
+| Opus | `run_codex_worker` | `--sandbox read-only --effort medium --compact` |
+| Codex | `run_opus_worker` | `--read-only --effort medium --compact` |
 
-### Circuit Breaker (Prevent Infinite Loops)
-- **Max review-fix rounds per task**: `2`
-- **Max re-plan rounds per task**: `2`
-- If either cap is reached, **stop immediately** and report to the user: what succeeded, exact failing evidence/root cause, what was tried, and concrete next options (e.g., switch executor backend, adjust spec, or intervene manually).
+- The reviewer has no write access and must actively try to **disprove** the change: spec/contract violations, edge cases, regressions, false assumptions.
+- Check each finding against the code. Any material defect is a Review **FAIL**; note non-material findings in the final report.
+
+---
+
+## Phase 4 — Routing, Session Strategy & Circuit Breaker
+
+Check the exit code first, then match the first applicable row top to bottom.
+
+| Outcome | AGY Action | Session Strategy |
+| --- | --- | --- |
+| Non-zero exit, no worktree changes (sync/argument/binary/auth failure), even when `STATUS:` and `session_id` are absent | Read stderr and fix the invocation; ask the user on auth/quota or a Stop Boundary | **Fresh session** (Template 1) |
+| Non-zero exit with partial edits, or exit 0 with a missing/invalid `STATUS:` line | Inspect stderr, raw `log=<path>`, `git status --short`, and `git diff HEAD`; keep or revert partial edits; treat as `BLOCKED` / `REPLAN_REQUIRED` | **Fresh session + Template 3** (never `--resume`) |
+| A row below calls for `--resume` but no `session_id` was captured | Send the same fix or answer as an evidence-only handoff | **Fresh session + Template 3** |
+| `STATUS: DONE` + Review **PASS** | Advance to next task or finish | **Fresh session** (Template 1) for next independent task |
+| `STATUS: DONE_WITH_CONCERNS` | Inspect concerns in Phase 3; patch if material, note if benign | If a fix is needed, route as Review **FAIL** |
+| Review **FAIL**, 1st round, minor | Send exact defects (`file:line`) and required proof | **`--resume <session_id>`** (Template 2) |
+| Review **FAIL**, 2nd round or unsound approach | Record rejected hypotheses and restate the fix | **Fresh session + Template 3** |
+| `STATUS: NEEDS_CONTEXT` | Supply missing facts or decisions (ask user only on Stop Boundary) | **`--resume <session_id>`** (Template 2) |
+| `STATUS: BLOCKED` / `REPLAN_REQUIRED` | Diagnose logs and repair the plan | **Fresh session + Template 3** (optionally switch Opus ↔ Codex) |
+
+- **`--resume <session_id>`**: ONLY for the 1st minor review fix (1–2 localized defects on a sound approach), `NEEDS_CONTEXT` answers, or minor clarifications — and only while the context is clean, the last run exited 0 with a valid `STATUS:` line, and its `session_id` was captured. Otherwise use a fresh session.
+- **Partial edits**: "Worktree changes" means changes since the Turn-0 baseline. When reverting, undo only the worker's edits; restore files that were dirty at Turn 0 from the baseline, never from `HEAD`. State in Template 3 whether the partial edits were kept or reverted.
+- **Fresh Session + Evidence-Only Handoff (Template 3)**: Mandatory on the 2nd review-fix round, `BLOCKED` / `REPLAN_REQUIRED` approach pivots, a non-zero exit with partial edits, an exit-0 run with a missing/invalid `STATUS:` line, a missing `session_id` when a row calls for `--resume`, polluted context, or a backend switch (`Opus <-> Codex`). Hand over evidence only; never dump full prior transcripts.
+- **Circuit Breaker**: At most **2 review-fix rounds** and **2 re-plan rounds** per task. On hitting either limit, stop and report completed work, failing evidence, attempts made, and concrete next options.
 
 ---
 
 ## Final Report
-When all tasks pass Phase 3 review, summarize concisely for the user:
-- Completed scope and key file changes (`git diff --stat`)
-- Verified test/build outputs (actual observed results only)
-- Executor backend(s), effort level(s), turn count, and `session_id`(s) used
-- Any open concerns or follow-up items (reminder: working tree is uncommitted unless commit was requested)
+Summarize concisely once Phase 3 passes: completed scope, `git diff --stat`, observed `Final check` result and exit code (or N/A + substitute check), Stage 3 verdict if run, backend/effort/turns/`session_id`(s) used, and any open notes (working tree stays uncommitted unless commit was requested).

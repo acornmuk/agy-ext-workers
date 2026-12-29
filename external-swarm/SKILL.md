@@ -93,7 +93,10 @@ verification).
 3. **Worker brief**: Prepend this one-line instruction to every coding worker's
    `brief` (do not load `references/swarm-opus-worker.md` yourself — it is for coding workers
    only):
-   > `Read /home/kim/.gemini/config/skills/external-swarm/references/swarm-opus-worker.md and follow it (effort: <medium|high|max>).`
+   > `Read ~/.gemini/config/skills/external-swarm/references/swarm-opus-worker.md and follow it (effort: <medium|high|max>).`
+
+   `~` is the user's home directory (`$HOME` on Linux, `%USERPROFILE%` on
+   Windows); expand it to an absolute path if the file tool requires one.
 4. **Verifiers & researchers stay native**: Add `verifier` and research workers
    with `model` omitted (your own model) and `workspace:"inherit"` so they
    review diffs and run tests directly (for `workspace:"share"` authors, have
