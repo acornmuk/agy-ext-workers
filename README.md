@@ -5,7 +5,7 @@ Repository for managing custom Antigravity skills with Git. Supports both Ubuntu
 ## Included Skills
 
 - `opus-worker`: Delegates tasks to the local Claude Code Opus worker CLI (`claude-worker` / `claude -p`).
-- `external-orchestrator`: Single-thread orchestration where AGY handles planning and verification while delegating bounded implementation steps to an external CLI executor (Claude Opus 5.6 default; Codex Astra 6.3 optional).
+- `external-orchestrator`: Single-thread orchestration where AGY handles planning and verification while delegating bounded implementation steps to an external CLI executor (Claude Opus default; Codex optional).
 - `external-swarm`: Hybrid swarm workflow that keeps AGY coordination and board/UI while delegating coding work to external Claude Code Opus workers.
 - `codex-worker`: Delegates tasks to the local Codex CLI (`codex exec`).
 
@@ -48,7 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 - Skills are linked via Directory Junctions, so neither administrator privileges nor Developer Mode is required.
 - `worker-rules.md` tries a symlink first and falls back to copying when symlink privileges are unavailable. If copied, re-run with `-Backup` after updating the source file.
-- Options: `-SkillsDir <path>`, `-Backup`, `-SkillsOnly`.
+- Options: `-SkillsDir <path>`, `-Backup`, `-SkillsOnly` (if using a custom `-SkillsDir`, set `GEMINI_SKILLS_DIR` to the same path so skill invocation snippets resolve automatically).
 - `bin/claude-worker` is bash-only and is not installed on Windows; `run_opus_worker.ps1` locates `claude` directly and injects the rules.
 - For prompts containing non-ASCII text, pass a UTF-8 file with `--prompt-file` instead of piping via stdin.
 

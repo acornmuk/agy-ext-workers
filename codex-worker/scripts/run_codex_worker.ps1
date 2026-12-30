@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
 function Write-Stderr([string]$Message) {
     [Console]::Error.WriteLine($Message)
@@ -61,6 +62,97 @@ function ConvertTo-NativeArgument([string]$Value) {
     return $escaped
 }
 
+function Format-ProcessArguments([string[]]$ArgumentList) {
+    $quoted = foreach ($arg in $ArgumentList) {
+        if ($arg.Length -gt 0 -and $arg -notmatch '[\s"]') {
+            $arg
+        } else {
+            $escaped = ($arg -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            '"' + $escaped + '"'
+        }
+    }
+    return ($quoted -join ' ')
+}
+
+function Stop-ProcessTree($Process) {
+    if (-not $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            if ($env:OS -eq 'Windows_NT') {
+                & taskkill.exe /T /F /PID $Process.Id 2>$null | Out-Null
+            }
+            if (-not $Process.HasExited) { $Process.Kill() }
+        }
+    } catch {}
+}
+
+function Invoke-WithTimeout([string]$Binary, [string[]]$ArgumentList, [string]$InputText, [int]$TimeoutSeconds, [System.IO.StreamWriter]$LogWriter, [int]$IsCompact) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $false
+    $psi.StandardOutputEncoding = $utf8NoBom
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+
+    $argString = Format-ProcessArguments $ArgumentList
+    if ($env:OS -eq 'Windows_NT' -and $Binary -match '\.(cmd|bat)$') {
+        $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+        $psi.Arguments = '/d /s /c ""' + $Binary + '" ' + $argString + '"'
+    } elseif ($Binary -match '\.ps1$') {
+        $pwshExe = (Get-Process -Id $PID).MainModule.FileName
+        $psi.FileName = $pwshExe
+        $psi.Arguments = Format-ProcessArguments (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Binary) + $ArgumentList)
+    } else {
+        $psi.FileName = $Binary
+        $psi.Arguments = $argString
+    }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    try {
+        $inputBytes = $utf8NoBom.GetBytes($InputText)
+        $writeTask = $proc.StandardInput.BaseStream.WriteAsync($inputBytes, 0, $inputBytes.Length)
+        $writeClosed = $false
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $deadlineMs = [int64]$TimeoutSeconds * 1000
+        $readTask = $proc.StandardOutput.ReadLineAsync()
+
+        while ($true) {
+            if (-not $writeClosed -and $writeTask.IsCompleted) {
+                try { $proc.StandardInput.Close() } catch {}
+                $writeClosed = $true
+            }
+            $remaining = $deadlineMs - $sw.ElapsedMilliseconds
+            if ($remaining -le 0) {
+                Stop-ProcessTree $proc
+                return @{ ExitCode = 124; TimedOut = $true }
+            }
+            $slice = if ($remaining -lt 200) { [int]$remaining } else { 200 }
+            if ($readTask.Wait($slice)) {
+                $line = $readTask.Result
+                if ($null -eq $line) { break }
+                $LogWriter.WriteLine($line)
+                if (-not $IsCompact) { [Console]::Out.WriteLine($line) }
+                $readTask = $proc.StandardOutput.ReadLineAsync()
+            }
+        }
+        if (-not $writeClosed) {
+            try { $proc.StandardInput.Close() } catch {}
+        }
+        $remaining = $deadlineMs - $sw.ElapsedMilliseconds
+        if ($remaining -lt 0) { $remaining = 0 }
+        if (-not $proc.WaitForExit([int][Math]::Min($remaining, [int]::MaxValue))) {
+            Stop-ProcessTree $proc
+            return @{ ExitCode = 124; TimedOut = $true }
+        }
+        return @{ ExitCode = [int]$proc.ExitCode; TimedOut = $false }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 function Merge-CarriageReturn([string]$Text) {
     $cr = [char]13
     $lines = foreach ($line in $Text.Replace("`r`n", "`n").Split([char]10)) {
@@ -118,15 +210,18 @@ $Cwd = (Get-Location).ProviderPath
 $Model = if ($env:CODEX_MODEL) { $env:CODEX_MODEL } else { 'gpt-6.3-astra' }
 $Effort = if ($env:CODEX_EFFORT) { $env:CODEX_EFFORT } else { 'medium' }
 $Sandbox = if ($env:CODEX_SANDBOX) { $env:CODEX_SANDBOX } else { 'workspace-write' }
+$SandboxFlag = ''
+$ReadOnlyFlag = 0
 $Persist = 0
 $ResumeId = ''
 $LogFile = ''
 $PromptFile = ''
 $Compact = 0
 $MaxChars = '12000'
+$TimeoutSec = if ($env:WORKER_TIMEOUT) { [string]$env:WORKER_TIMEOUT } else { '0' }
 $ExtraArgs = @()
 
-$valueFlags = '--cwd', '--model', '--effort', '--sandbox', '--resume', '--log', '--prompt-file', '--max-chars'
+$valueFlags = '--cwd', '--model', '--effort', '--sandbox', '--resume', '--log', '--prompt-file', '--max-chars', '--timeout'
 $wrapperFlags = $valueFlags + @('--persist', '--compact', '--read-only', '--')
 $i = 0
 while ($i -lt $args.Count) {
@@ -147,6 +242,10 @@ while ($i -lt $args.Count) {
         $Compact = 1
         continue
     }
+    if ($flag -ceq '--read-only') {
+        $ReadOnlyFlag = 1
+        continue
+    }
     if ($valueFlags -cnotcontains $flag) {
         $ExtraArgs += $flag
         continue
@@ -161,11 +260,12 @@ while ($i -lt $args.Count) {
         '--cwd' { $Cwd = $value }
         '--model' { $Model = $value }
         '--effort' { $Effort = $value }
-        '--sandbox' { $Sandbox = $value }
+        '--sandbox' { $Sandbox = $value; $SandboxFlag = $value }
         '--resume' { $ResumeId = $value }
         '--log' { $LogFile = $value }
         '--prompt-file' { $PromptFile = $value }
         '--max-chars' { $MaxChars = $value }
+        '--timeout' { $TimeoutSec = $value }
     }
 }
 if ($ResumeId) { $Persist = 1 }
@@ -174,9 +274,26 @@ if ($MaxChars -notmatch '\A0*[1-9][0-9]{0,8}\z') {
     Write-Stderr "error: invalid --max-chars value '$MaxChars' (expected: integer from 1 to 999999999)"
     exit 2
 }
+if ($TimeoutSec -notmatch '\A0*[0-9]{1,8}\z') {
+    Write-Stderr "error: invalid --timeout value '$TimeoutSec' (expected: integer seconds from 0 to 99999999, 0 to disable)"
+    exit 2
+}
+$TimeoutInt = [int]$TimeoutSec
+
 if ('low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent' -cnotcontains $Effort) {
     Write-Stderr "error: invalid --effort value '$Effort' (expected: low|medium|high|xhigh|max|ultra|persistent)"
     exit 2
+}
+if ($SandboxFlag -and 'read-only', 'workspace-write', 'danger-full-access' -cnotcontains $SandboxFlag) {
+    Write-Stderr "error: invalid --sandbox value '$SandboxFlag' (expected: read-only|workspace-write|danger-full-access)"
+    exit 2
+}
+if ($ReadOnlyFlag) {
+    if ($SandboxFlag -and $SandboxFlag -cne 'read-only') {
+        Write-Stderr "error: --sandbox $SandboxFlag cannot be combined with --read-only"
+        exit 2
+    }
+    $Sandbox = 'read-only'
 }
 if ('read-only', 'workspace-write', 'danger-full-access' -cnotcontains $Sandbox) {
     Write-Stderr "error: invalid --sandbox value '$Sandbox' (expected: read-only|workspace-write|danger-full-access)"
@@ -260,7 +377,9 @@ if ($LogFile) { $LogFile = $ExecutionContext.SessionState.Path.GetUnresolvedProv
 Push-Location -LiteralPath $Cwd
 $Cwd = (Get-Location).ProviderPath
 $Status = 1
+$TimedOut = $false
 $writer = $null
+$runClock = [System.Diagnostics.Stopwatch]::StartNew()
 try {
     if (-not $LogFile) {
         $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -293,48 +412,83 @@ try {
     $cliArgs += '-'
 
     $resumeLabel = if ($ResumeId) { $ResumeId } else { 'none' }
-    Write-Stderr "[codex-worker] cwd=$Cwd model=$Model effort=$Effort sandbox=$Sandbox persist=$Persist resume=$resumeLabel compact=$Compact log=$LogFile"
-
-    if (Test-LegacyArgumentPassing $CodexBin) {
-        $cliArgs = @($cliArgs | ForEach-Object { ConvertTo-NativeArgument $_ })
-    }
+    Write-Stderr "[codex-worker] cwd=$Cwd model=$Model effort=$Effort sandbox=$Sandbox persist=$Persist resume=$resumeLabel compact=$Compact timeout=${TimeoutInt}s log=$LogFile"
 
     $writer = New-Object System.IO.StreamWriter($LogFile, $false, $utf8NoBom)
     $writer.AutoFlush = $true
-    $ErrorActionPreference = 'Continue'
-    $global:LASTEXITCODE = 0
-    $Prompt | & $CodexBin @cliArgs | ForEach-Object {
-        $writer.WriteLine([string]$_)
-        if (-not $Compact) { [Console]::Out.WriteLine([string]$_) }
+
+    if ($TimeoutInt -gt 0) {
+        $runResult = Invoke-WithTimeout $CodexBin $cliArgs $Prompt $TimeoutInt $writer $Compact
+        $Status = [int]$runResult.ExitCode
+        $TimedOut = [bool]$runResult.TimedOut
+    } else {
+        $nativeArgs = $cliArgs
+        if (Test-LegacyArgumentPassing $CodexBin) {
+            $nativeArgs = @($cliArgs | ForEach-Object { ConvertTo-NativeArgument $_ })
+        }
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 0
+        $Prompt | & $CodexBin @nativeArgs | ForEach-Object {
+            $writer.WriteLine([string]$_)
+            if (-not $Compact) { [Console]::Out.WriteLine([string]$_) }
+        }
+        $Status = $LASTEXITCODE
     }
-    $Status = $LASTEXITCODE
 } catch {
     Write-Stderr "error: $($_.Exception.Message)"
 } finally {
+    $runClock.Stop()
     if ($writer) { $writer.Dispose() }
     Pop-Location
 }
 
+if ($TimedOut) { Write-Stderr "[codex-worker] timed out after ${TimeoutInt}s" }
+
 $SessionId = ''
+$turnsCount = 0
+$durSec = $runClock.Elapsed.TotalSeconds
+$hasUsage = $false
+$inTok = [int64]0
+$cachedTok = [int64]0
+$outTok = [int64]0
+
 if ($LogFile -and (Test-Path -LiteralPath $LogFile)) {
-    $lines = [System.IO.File]::ReadAllLines($LogFile, [System.Text.Encoding]::UTF8)
-    foreach ($line in $lines) {
+    foreach ($line in [System.IO.File]::ReadAllLines($LogFile, [System.Text.Encoding]::UTF8)) {
         if (-not $line.TrimStart().StartsWith('{')) { continue }
         try { $record = ConvertFrom-Json -InputObject $line } catch { continue }
-        if ($record.thread_id) {
+        if (-not $SessionId -and $record.thread_id) {
             $SessionId = [string]$record.thread_id
-            break
+        }
+        if ($record.type -ceq 'turn.completed') {
+            $turnsCount++
+            if ($record.usage) {
+                $hasUsage = $true
+                $inTok += [int64]($record.usage.input_tokens -as [int64])
+                $cachedTok += [int64]($record.usage.cached_input_tokens -as [int64])
+                $outTok += [int64]($record.usage.output_tokens -as [int64])
+            }
         }
     }
 }
 if ($SessionId) { Write-Stderr "[codex-worker] session_id=$SessionId" }
+$statsParts = @("exit=$Status")
+if ($turnsCount -gt 0) { $statsParts += "turns=$turnsCount" }
+$statsParts += ('duration=' + $durSec.ToString('F1', $invariant) + 's')
+if ($hasUsage) { $statsParts += "in=$inTok", "cached=$cachedTok", "out=$outTok" }
+Write-Stderr ('[codex-worker] stats: ' + ($statsParts -join ' '))
 
 if ($Compact -and $LogFile -and (Test-Path -LiteralPath $LogFile)) {
     try {
         $raw = [System.IO.File]::ReadAllText($LogFile, [System.Text.Encoding]::UTF8)
         $text = Limit-Text (Get-FinalText $raw) ([int]$MaxChars) $LogFile
         if (-not $text.Trim()) {
-            $text = "[codex-worker] compact: no final agent message in log (exit=$Status); full log: $LogFile"
+            if ($TimedOut) {
+                $text = "[codex-worker] compact: timed out after ${TimeoutInt}s with no final agent message (exit=$Status); full log: $LogFile"
+            } else {
+                $text = "[codex-worker] compact: no final agent message in log (exit=$Status); full log: $LogFile"
+            }
+        } elseif ($TimedOut) {
+            $text = "[exit=$Status; timed out after ${TimeoutInt}s; partial output]`n$text"
         } elseif ($Status -ne 0) {
             $text = "[exit=$Status; partial output]`n$text"
         }

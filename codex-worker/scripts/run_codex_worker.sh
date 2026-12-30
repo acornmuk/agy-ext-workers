@@ -28,12 +28,39 @@ find_python() {
   fi
 }
 
+run_with_python_timeout() {
+  "${PYTHON_CMD[@]}" -c '
+import os, signal, subprocess, sys
+timeout_sec = int(sys.argv[1])
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=timeout_sec))
+except subprocess.TimeoutExpired:
+    for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 1)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=grace)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+    sys.exit(124)
+' "$TIMEOUT" "$@"
+}
+
 # Prints any errors, then the final agent message, sliced to MAX_CHARS and labeled on non-zero exit.
 emit_compact() {
-  local text="" head_chars tail_chars
+  local text="" head_chars tail_chars exit_prefix=""
   [[ -f "$LOG_FILE" ]] || return 0
+  if [[ "$TIMED_OUT" -eq 1 ]]; then
+    exit_prefix="[exit=${STATUS}; timed out after ${TIMEOUT}s; partial output]"
+  elif [[ "$STATUS" -ne 0 ]]; then
+    exit_prefix="[exit=${STATUS}; partial output]"
+  fi
   if [[ ${#PYTHON_CMD[@]} -gt 0 ]]; then
-    "${PYTHON_CMD[@]}" - "$LOG_FILE" "$MAX_CHARS" "$STATUS" <<'PY' 2>/dev/null && return 0
+    "${PYTHON_CMD[@]}" - "$LOG_FILE" "$MAX_CHARS" "$STATUS" "$TIMED_OUT" "$TIMEOUT" <<'PY' 2>/dev/null && return 0
 import json, os, re, sys
 
 def collapse(value):
@@ -41,6 +68,7 @@ def collapse(value):
     return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in lines)
 
 log_file, max_chars, status = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+timed_out, timeout_sec = int(sys.argv[4]), int(sys.argv[5])
 with open(log_file, "rb") as f:
     raw = f.read().decode("utf-8", "replace")
 
@@ -73,7 +101,10 @@ if not text.strip():
 
 text = collapse(text)
 if not text.strip():
-    notice = "[codex-worker] compact: no final agent message in log (exit=%d); full log: " % status
+    if timed_out:
+        notice = "[codex-worker] compact: timed out after %ds with no final agent message (exit=%d); full log: " % (timeout_sec, status)
+    else:
+        notice = "[codex-worker] compact: no final agent message in log (exit=%d); full log: " % status
     sys.stdout.buffer.write(notice.encode("utf-8") + os.fsencode(log_file) + b"\n")
     sys.stdout.buffer.flush()
 else:
@@ -88,7 +119,9 @@ else:
             + b" ...]\n"
             + text[head - max_chars:].encode("utf-8", "replace")
         )
-    if status != 0:
+    if timed_out:
+        out = ("[exit=%d; timed out after %ds; partial output]\n" % (status, timeout_sec)).encode("utf-8") + out
+    elif status != 0:
         out = b"[exit=%d; partial output]\n" % status + out
     sys.stdout.buffer.write(out if out.endswith(b"\n") else out + b"\n")
     sys.stdout.buffer.flush()
@@ -114,11 +147,15 @@ PY
     text="$(LC_ALL=C sed -e $'s/\r*$//' -e $'s/.*\r//' -e '/^[[:space:]]*{[[:space:]]*["}]/d' "$LOG_FILE")"
   fi
   if [[ ! "$text" =~ [^[:space:]] ]]; then
-    printf '[codex-worker] compact: no final agent message in log (exit=%s); full log: %s\n' "$STATUS" "$LOG_FILE"
+    if [[ "$TIMED_OUT" -eq 1 ]]; then
+      printf '[codex-worker] compact: timed out after %ss with no final agent message (exit=%s); full log: %s\n' "$TIMEOUT" "$STATUS" "$LOG_FILE"
+    else
+      printf '[codex-worker] compact: no final agent message in log (exit=%s); full log: %s\n' "$STATUS" "$LOG_FILE"
+    fi
     return 0
   fi
-  if [[ "$STATUS" -ne 0 ]]; then
-    printf '[exit=%s; partial output]\n' "$STATUS"
+  if [[ -n "$exit_prefix" ]]; then
+    printf '%s\n' "$exit_prefix"
   fi
   if [[ ${#text} -gt $MAX_CHARS ]]; then
     head_chars=$((MAX_CHARS / 3))
@@ -130,11 +167,75 @@ PY
   fi
 }
 
+emit_telemetry() {
+  local elapsed_int=$(( ${END_EPOCH%%.*} - ${START_EPOCH%%.*} ))
+  [[ "$elapsed_int" -lt 0 ]] && elapsed_int=0
+  if [[ ${#PYTHON_CMD[@]} -gt 0 && -f "$LOG_FILE" ]]; then
+    "${PYTHON_CMD[@]}" - "$LOG_FILE" "$STATUS" "$START_EPOCH" "$END_EPOCH" <<'PY' >&2 2>/dev/null && return 0
+import json, sys
+
+log_file, status = sys.argv[1], int(sys.argv[2])
+try:
+    wall_s = max(0.0, float(sys.argv[4]) - float(sys.argv[3]))
+except Exception:
+    wall_s = 0.0
+
+sid = ""
+turns = 0
+has_usage = False
+in_tok = cached_tok = out_tok = 0
+
+with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+    for line in f:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if not sid and obj.get("thread_id"):
+            sid = str(obj["thread_id"])
+        if obj.get("type") == "turn.completed":
+            turns += 1
+            u = obj.get("usage")
+            if isinstance(u, dict):
+                has_usage = True
+                in_tok += int(u.get("input_tokens") or 0)
+                cached_tok += int(u.get("cached_input_tokens") or 0)
+                out_tok += int(u.get("output_tokens") or 0)
+
+if sid:
+    sys.stdout.write(f"[codex-worker] session_id={sid}\n")
+
+parts = [f"exit={status}"]
+if turns > 0:
+    parts.append(f"turns={turns}")
+parts.append(f"duration={wall_s:.1f}s")
+if has_usage:
+    parts.append(f"in={in_tok}")
+    parts.append(f"cached={cached_tok}")
+    parts.append(f"out={out_tok}")
+sys.stdout.write("[codex-worker] stats: " + " ".join(parts) + "\n")
+PY
+  fi
+  if [[ -f "$LOG_FILE" ]] && command -v jq >/dev/null 2>&1; then
+    local sid=""
+    sid="$(jq -rR 'fromjson? | objects | .thread_id // empty' "$LOG_FILE" 2>/dev/null | head -n 1 || true)"
+    [[ -n "$sid" ]] && echo "[codex-worker] session_id=${sid}" >&2
+  fi
+  echo "[codex-worker] stats: exit=${STATUS} duration=${elapsed_int}.0s" >&2
+}
+
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")")")"
 CWD="$(pwd)"
 MODEL="${CODEX_MODEL:-gpt-6.3-astra}"
 EFFORT="${CODEX_EFFORT:-medium}"
 SANDBOX="${CODEX_SANDBOX:-workspace-write}"
+SANDBOX_FLAG=""
+READ_ONLY_FLAG=0
 CODEX_BIN="${CODEX_BIN:-$(command -v codex 2>/dev/null || echo "${HOME}/.local/bin/codex")}"
 PERSIST=0
 RESUME_ID=""
@@ -142,6 +243,7 @@ LOG_FILE=""
 PROMPT_FILE=""
 COMPACT=0
 MAX_CHARS=12000
+TIMEOUT="${WORKER_TIMEOUT:-0}"
 EXTRA_ARGS=()
 
 if [[ -n "${CODEX_WORKER_RULES:-}" ]]; then
@@ -156,7 +258,7 @@ fi
 require_value() {
   if [[ $# -ge 2 ]]; then
     case "$2" in
-      --cwd|--model|--effort|--sandbox|--persist|--resume|--log|--prompt-file|--compact|--max-chars|--read-only|--) ;;
+      --cwd|--model|--effort|--sandbox|--persist|--resume|--log|--prompt-file|--compact|--max-chars|--timeout|--read-only|--) ;;
       *) return 0 ;;
     esac
   fi
@@ -184,7 +286,12 @@ while [[ $# -gt 0 ]]; do
     --sandbox)
       require_value "$@"
       SANDBOX="$2"
+      SANDBOX_FLAG="$2"
       shift 2
+      ;;
+    --read-only)
+      READ_ONLY_FLAG=1
+      shift
       ;;
     --persist)
       PERSIST=1
@@ -215,6 +322,11 @@ while [[ $# -gt 0 ]]; do
       MAX_CHARS="$2"
       shift 2
       ;;
+    --timeout)
+      require_value "$@"
+      TIMEOUT="$2"
+      shift 2
+      ;;
     --)
       shift
       EXTRA_ARGS+=("$@")
@@ -233,6 +345,12 @@ if [[ ! "$MAX_CHARS" =~ ^0*[1-9][0-9]{0,8}$ ]]; then
 fi
 MAX_CHARS=$((10#$MAX_CHARS))
 
+if [[ ! "$TIMEOUT" =~ ^0*[0-9]{1,8}$ ]]; then
+  echo "error: invalid --timeout value '${TIMEOUT}' (expected: integer seconds from 0 to 99999999, 0 to disable)" >&2
+  exit 2
+fi
+TIMEOUT=$((10#$TIMEOUT))
+
 case "$EFFORT" in
   low|medium|high|xhigh|max|ultra|persistent)
     ;;
@@ -241,6 +359,24 @@ case "$EFFORT" in
     exit 2
     ;;
 esac
+
+if [[ -n "$SANDBOX_FLAG" ]]; then
+  case "$SANDBOX_FLAG" in
+    read-only|workspace-write|danger-full-access) ;;
+    *)
+      echo "error: invalid --sandbox value '${SANDBOX_FLAG}' (expected: read-only|workspace-write|danger-full-access)" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+if [[ "$READ_ONLY_FLAG" -eq 1 ]]; then
+  if [[ -n "$SANDBOX_FLAG" && "$SANDBOX_FLAG" != "read-only" ]]; then
+    echo "error: --sandbox ${SANDBOX_FLAG} cannot be combined with --read-only" >&2
+    exit 2
+  fi
+  SANDBOX="read-only"
+fi
 
 case "$SANDBOX" in
   read-only|workspace-write|danger-full-access)
@@ -306,6 +442,18 @@ CDPATH= cd -- "$CWD"
 CWD="$(pwd -P)"
 find_python
 
+TIMEOUT_BIN=""
+if [[ "$TIMEOUT" -gt 0 ]]; then
+  if command -v timeout >/dev/null 2>&1; then
+    TIMEOUT_BIN="timeout"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    TIMEOUT_BIN="gtimeout"
+  elif [[ ${#PYTHON_CMD[@]} -eq 0 ]]; then
+    echo "error: --timeout requires 'timeout' (coreutils) or python3" >&2
+    exit 2
+  fi
+fi
+
 RULES_ARGS=()
 if [[ -f "$RULES_FILE" ]]; then
   RULES_TOML=""
@@ -331,7 +479,7 @@ if [[ "$PERSIST" -eq 0 ]]; then
   EPHEMERAL_ARGS=(--ephemeral)
 fi
 
-echo "[codex-worker] cwd=${CWD} model=${MODEL} effort=${EFFORT} sandbox=${SANDBOX} persist=${PERSIST} resume=${RESUME_ID:-none} compact=${COMPACT} log=${LOG_FILE}" >&2
+echo "[codex-worker] cwd=${CWD} model=${MODEL} effort=${EFFORT} sandbox=${SANDBOX} persist=${PERSIST} resume=${RESUME_ID:-none} compact=${COMPACT} timeout=${TIMEOUT}s log=${LOG_FILE}" >&2
 
 if [[ -n "$RESUME_ID" ]]; then
   CODEX_CMD=(
@@ -372,39 +520,31 @@ else
   )
 fi
 
-STATUS=0
-if [[ "$COMPACT" -eq 1 ]]; then
-  "${CODEX_CMD[@]}" <<< "$PROMPT" > "$LOG_FILE" || STATUS=$?
-else
-  "${CODEX_CMD[@]}" <<< "$PROMPT" | tee "$LOG_FILE" || STATUS=$?
+RUN_CMD=("${CODEX_CMD[@]}")
+if [[ "$TIMEOUT" -gt 0 ]]; then
+  if [[ -n "$TIMEOUT_BIN" ]]; then
+    RUN_CMD=("$TIMEOUT_BIN" -k 5 "$TIMEOUT" "${CODEX_CMD[@]}")
+  else
+    RUN_CMD=(run_with_python_timeout "${CODEX_CMD[@]}")
+  fi
 fi
 
-SESSION_ID=""
-if [[ ${#PYTHON_CMD[@]} -gt 0 ]]; then
-  SESSION_ID="$("${PYTHON_CMD[@]}" - "$LOG_FILE" <<'PY' 2>/dev/null || true
-import json, sys
-sid = ""
-with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as f:
-    for line in f:
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(obj, dict) and obj.get("thread_id"):
-            sid = obj["thread_id"]
-            break
-sys.stdout.write(sid)
-PY
-)"
-elif command -v jq >/dev/null 2>&1; then
-  SESSION_ID="$(jq -rR 'fromjson? | objects | .thread_id // empty' "$LOG_FILE" 2>/dev/null | head -n 1 || true)"
+START_EPOCH="${EPOCHREALTIME:-$(date +%s)}"
+STATUS=0
+if [[ "$COMPACT" -eq 1 ]]; then
+  "${RUN_CMD[@]}" <<< "$PROMPT" > "$LOG_FILE" || STATUS=$?
+else
+  "${RUN_CMD[@]}" <<< "$PROMPT" | tee "$LOG_FILE" || STATUS=$?
 fi
-if [[ -n "$SESSION_ID" ]]; then
-  echo "[codex-worker] session_id=${SESSION_ID}" >&2
+END_EPOCH="${EPOCHREALTIME:-$(date +%s)}"
+
+TIMED_OUT=0
+if [[ "$TIMEOUT" -gt 0 && "$STATUS" -eq 124 ]]; then
+  TIMED_OUT=1
+  echo "[codex-worker] timed out after ${TIMEOUT}s" >&2
 fi
+
+(emit_telemetry) || true
 
 if [[ "$COMPACT" -eq 1 ]]; then
   (emit_compact) || true

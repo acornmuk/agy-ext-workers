@@ -22,10 +22,9 @@ Pass file paths, symbol names, and settled decisions so the executor reads the w
   - <decision 1>
   - <decision 2>
 
-### Environment Snapshot (Turn-0)
+### Environment Snapshot
 <10–20 lines max>
-- `git status --short`: <clean, or pre-existing changes to leave alone>
-- Baseline snapshot (only when dirty): `BASE_STASH=<hash>`; untracked at Turn 0: <paths, or none>; baseline copies of pre-existing untracked targets: <target -> copy path, if applicable>
+- `git status --short`: <clean, or pre-existing out-of-scope changes to leave untouched>
 - Layout: <key directories only>
 - Toolchain & test runner: <binary/version from preflight, plus expected test command>
 
@@ -40,7 +39,7 @@ Pass file paths, symbol names, and settled decisions so the executor reads the w
 
 ## Verification Commands
 - Focused check (while iterating): `<focused test/lint command>`
-- Final check (run once before finishing; must exit 0, the orchestrator re-runs it): `<full verification command>`
+- Final check (run once before finishing; must exit 0 and directly exercise the changed behavior — add a regression test or minimal reproducer if existing tests do not cover it): `<full verification command>`
 
 ## Re-plan Triggers (STOP immediately — do NOT guess or work around)
 Stop and report `STATUS: BLOCKED` or `STATUS: NEEDS_CONTEXT` if ANY of the following occurs:
@@ -49,7 +48,7 @@ Stop and report `STATUS: BLOCKED` or `STATUS: NEEDS_CONTEXT` if ANY of the follo
 3. An unsettled architectural decision or out-of-scope file modification is required.
 
 ## Required Final Report
-Before exiting, self-review `git status --short`, `git diff HEAD`, and any created or modified untracked files (compare modified untracked targets against their baseline copies if provided), and end your final response with ONE status line:
+Before exiting, self-review `git status --short`, `git diff -- <in-scope paths>`, and any newly created files (confirm out-of-scope files were left untouched), and end your final response with ONE status line:
 - `STATUS: DONE`
 - `STATUS: DONE_WITH_CONCERNS` (list specific concerns)
 - `STATUS: NEEDS_CONTEXT` (list exact questions or missing decisions)
@@ -65,7 +64,7 @@ Also include:
 
 ## Template 2 — Resume Follow-Up Packet (`--resume <session_id>`)
 
-Use ONLY for the 1st minor review fix (1–2 localized defects on a sound approach), `NEEDS_CONTEXT` answers, or minor clarifications while the session context is clean. For anything else on the same task, use Template 3.
+Use ONLY when eligible for `--resume` under `SKILL.md` Phase 4 (Rule 3). For any other follow-up or retry on the same task, use Template 3.
 
 ```markdown
 # Follow-Up Packet (Turn <N>): <Review Fix | Context Answer | Clarification>
@@ -92,7 +91,7 @@ End with `STATUS: DONE | DONE_WITH_CONCERNS | NEEDS_CONTEXT | BLOCKED`, changed 
 
 ## Template 3 — Evidence-Only Handoff Packet (Fresh Session)
 
-Mandatory on the 2nd review-fix round, `BLOCKED` / `REPLAN_REQUIRED` approach pivots, polluted context, or a backend switch (`Opus <-> Codex`). Launch without `--resume`. Include only the evidence below; never paste full prior transcripts.
+Use for every retry, recovery, approach pivot, or backend switch routed to a fresh session under `SKILL.md` Phase 4 (Rule 4). Launch without `--resume`. Include only the evidence below; never paste full prior transcripts.
 
 ```markdown
 # Handoff Packet: <concise task title> (Attempt <N>)
@@ -104,13 +103,13 @@ Mandatory on the 2nd review-fix round, `BLOCKED` / `REPLAN_REQUIRED` approach pi
 - Target files & symbols: `path/to/fileA` (`symbolA`), `path/to/fileB` (`symbolB`)
 - Settled decisions: <decisions still in force, including the new approach>
 
-### Environment Snapshot (Turn-0)
-- <10–20 lines max, refreshed if the worktree changed>
-- Baseline snapshot (original Turn-0 values, only when dirty): `BASE_STASH=<hash>`; untracked at Turn 0: <paths, or none>; baseline copies of pre-existing untracked targets: <target -> copy path, if applicable>
+### Environment Snapshot
+- `git status --short`: <current status, noting any pre-existing out-of-scope changes to leave untouched>
+- Layout / Toolchain: <10–20 lines max>
 
 ## Current State
-- Worktree: <attempted patch is still applied | was reverted>
-- Attempted patch: <summary per file; run `git diff "${BASE_STASH:-HEAD}" -- <paths>` for details, with `BASE_STASH` set to the hash above; compare modified untracked targets against their baseline copies, or read them in full>
+- Worktree: <attempted patch on target files is still applied | was reverted>
+- Attempted patch: <summary per file; inspect `git diff -- <in-scope paths>` and any newly created files>
 
 ## Failing Verification Evidence
 - Command: `<exact command>` (exit code <N>)
@@ -134,14 +133,14 @@ Mandatory on the 2nd review-fix round, `BLOCKED` / `REPLAN_REQUIRED` approach pi
 
 ## Re-plan Triggers & Required Final Report
 - STOP and report if verification fails **twice consecutively** without a clear local fix, a stated contract is wrong, or an out-of-scope change is required.
-- Self-review `git status --short`, `git diff HEAD`, and any created or modified untracked files (compare modified untracked targets against their baseline copies if provided), then report changed files, exact verification output, any newly rejected hypotheses, and end with `STATUS: DONE | DONE_WITH_CONCERNS | NEEDS_CONTEXT | BLOCKED` (start a `BLOCKED` explanation with `REPLAN_REQUIRED:`).
+- Self-review `git status --short`, `git diff -- <in-scope paths>`, and any newly created files (confirm out-of-scope files were left untouched), then report changed files, exact verification output, any newly rejected hypotheses, and end with `STATUS: DONE | DONE_WITH_CONCERNS | NEEDS_CONTEXT | BLOCKED` (start a `BLOCKED` explanation with `REPLAN_REQUIRED:`).
 ```
 
 ---
 
 ## Template 4 — Read-Only Adversarial Review Packet
 
-Use for Phase 3 Stage 3, always in a fresh session on the model that did **not** implement the change. The Opus reviewer has no Bash and cannot run `git diff` or tests, so supply the diff (inline or as a patch file path), untracked files, and Stage 1 results. Leave out the implementer's reasoning.
+Use for Phase 3 Stage 3, always in a fresh session on the model that did **not** implement the change. The Opus reviewer has no Bash and cannot run `git diff` or tests, so supply the diff (inline or as a patch file path), newly created files, and Stage 1 results. Leave out the implementer's reasoning.
 
 ```markdown
 # Adversarial Review Packet: <concise task title>
@@ -155,10 +154,10 @@ Assume the change is wrong and actively try to disprove it.
 - <observable outcome 2>
 
 ## Change Under Review
-- Diff: <inline diff, or absolute path to the saved patch file>
-- New untracked files to read in full: `path/to/newFile`
+- Diff: <inline diff, or path to the saved patch file>
+- New files to read in full: `path/to/newFile`
 - Related callers/contracts: `path/to/fileA` (`symbolA`)
-- Pre-existing changes to ignore: <paths, or none>
+- Out-of-scope dirty files to ignore: <paths, or none>
 - Final check result: `<command>` -> exit code 0
 
 ## Attack Checklist
@@ -174,27 +173,27 @@ Assume the change is wrong and actively try to disprove it.
 - End with ONE line: `VERDICT: PASS` (no material defects), `VERDICT: FAIL` (at least one), or `VERDICT: INCONCLUSIVE` (state what is missing).
 ```
 
-Treat a non-zero exit, a missing/invalid `VERDICT:`, or `INCONCLUSIVE` as not passed: fix the invocation or supply the missing evidence and re-run once in a fresh session (max 1 retry). If it still fails, stop Stage 3 without reverting code and note the uncompleted review in the Final Report (ask the user on auth/quota limits).
-
 ---
 
 ## Invocation Snippets (Linux/macOS & Windows)
 
-All snippets pass `--compact`: stdout carries only the final answer (head 1/3 + tail 2/3 when over `--max-chars`, default `12000`), while the full raw JSONL remains in the file shown as `log=<path>` on stderr.
+All snippets pass `--compact`: stdout carries only the final answer (head 1/3 + tail 2/3 when over `--max-chars`, default `12000`), while the full raw JSONL remains in `log=<path>` on stderr.
 
 ### Linux / macOS (Bash)
 ```bash
+SKILLS_DIR="${GEMINI_SKILLS_DIR:-${HOME}/.gemini/config/skills}"
+
 # Opus — Turn 1 / Follow-up (add --resume "<session_id>")
-"${OPUS_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/opus-worker/scripts/run_opus_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
+"${OPUS_WORKER_SCRIPT:-${SKILLS_DIR}/opus-worker/scripts/run_opus_worker.sh}" \
+  --cwd "/path/to/workspace" \
   --effort medium \
   --compact <<'EOF'
 <packet>
 EOF
 
 # Codex — Turn 1 (--persist); Follow-up (replace --persist with --resume "<session_id>")
-"${CODEX_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/codex-worker/scripts/run_codex_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
+"${CODEX_WORKER_SCRIPT:-${SKILLS_DIR}/codex-worker/scripts/run_codex_worker.sh}" \
+  --cwd "/path/to/workspace" \
   --effort medium \
   --persist \
   --compact <<'EOF'
@@ -202,21 +201,21 @@ EOF
 EOF
 ```
 
-Read-only adversarial review (Template 4). Save the patch first and put its path in the packet. Diff against the recorded `BASE_STASH` hash when tracked files were dirty at Turn 0, otherwise `HEAD`. The patch omits untracked files: list every newly created one in the packet to be read in full, and for pre-existing untracked targets the worker edited, attach `diff -u <baseline-copy> <current-file>` (or list them to be read in full). On an unborn repo (no commits/`HEAD` yet), skip the `git diff ... HEAD` command below; instead pass `git diff --no-index -- <baseline-copy> <current-file>` output for modified files and list new files to be read in full:
+Read-only adversarial review (Template 4) — save the scoped patch first and list any newly created untracked files in the packet to be read in full:
 ```bash
-BASE_STASH="<recorded hash, or empty>"
-git -C "/absolute/path/to/workspace" diff "${BASE_STASH:-HEAD}" --output="/tmp/<task>-review.patch" -- <paths in scope>
+SKILLS_DIR="${GEMINI_SKILLS_DIR:-${HOME}/.gemini/config/skills}"
+git -C "/path/to/workspace" diff HEAD --output="${TMPDIR:-/tmp}/<task>-review.patch" -- <in-scope paths>
 
 # Opus implemented -> Codex reviews
-"${CODEX_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/codex-worker/scripts/run_codex_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
-  --sandbox read-only --effort medium --compact <<'EOF'
+"${CODEX_WORKER_SCRIPT:-${SKILLS_DIR}/codex-worker/scripts/run_codex_worker.sh}" \
+  --cwd "/path/to/workspace" \
+  --read-only --effort medium --compact <<'EOF'
 <review packet>
 EOF
 
 # Codex implemented -> Opus reviews
-"${OPUS_WORKER_SCRIPT:-${HOME}/.gemini/config/skills/opus-worker/scripts/run_opus_worker.sh}" \
-  --cwd "/absolute/path/to/workspace" \
+"${OPUS_WORKER_SCRIPT:-${SKILLS_DIR}/opus-worker/scripts/run_opus_worker.sh}" \
+  --cwd "/path/to/workspace" \
   --read-only --effort medium --compact <<'EOF'
 <review packet>
 EOF
@@ -231,21 +230,21 @@ $packet = @'
 $promptFile = Join-Path $env:TEMP "task-packet-$([guid]::NewGuid()).md"
 [System.IO.File]::WriteAllText($promptFile, $packet, (New-Object System.Text.UTF8Encoding($false)))
 
-$opus = if ($env:OPUS_WORKER_SCRIPT) { $env:OPUS_WORKER_SCRIPT } else { "$HOME\.gemini\config\skills\opus-worker\scripts\run_opus_worker.ps1" }
+$skillsDir = if ($env:GEMINI_SKILLS_DIR) { $env:GEMINI_SKILLS_DIR } else { "$HOME\.gemini\config\skills" }
+$opus = if ($env:OPUS_WORKER_SCRIPT) { $env:OPUS_WORKER_SCRIPT } else { Join-Path $skillsDir "opus-worker\scripts\run_opus_worker.ps1" }
 powershell -NoProfile -ExecutionPolicy Bypass -File $opus --cwd "C:\path\to\workspace" --effort medium --compact --prompt-file $promptFile
 
-$codex = if ($env:CODEX_WORKER_SCRIPT) { $env:CODEX_WORKER_SCRIPT } else { "$HOME\.gemini\config\skills\codex-worker\scripts\run_codex_worker.ps1" }
+$codex = if ($env:CODEX_WORKER_SCRIPT) { $env:CODEX_WORKER_SCRIPT } else { Join-Path $skillsDir "codex-worker\scripts\run_codex_worker.ps1" }
 powershell -NoProfile -ExecutionPolicy Bypass -File $codex --cwd "C:\path\to\workspace" --effort medium --persist --compact --prompt-file $promptFile
 ```
 
-Read-only adversarial review (Template 4). Save the patch, put its path in the packet, and write the packet to `$promptFile` as above. The same baseline and untracked-file rules apply (use `git diff --no-index -- <baseline-copy> <current-file>` in place of `diff -u`). On an unborn repo (no commits/`HEAD` yet), skip the `git diff ... HEAD` command below; instead pass `git diff --no-index -- <baseline-copy> <current-file>` output for modified files and list new files to be read in full:
+Read-only adversarial review (Template 4):
 ```powershell
-$baseStash = '<recorded hash, or empty>'
-$base = if ($baseStash) { $baseStash } else { 'HEAD' }
-git -C "C:\path\to\workspace" diff $base --output="C:\path\to\temp\<task>-review.patch" -- <paths in scope>
+$patchFile = Join-Path $env:TEMP "<task>-review.patch"
+git -C "C:\path\to\workspace" diff HEAD --output="$patchFile" -- <in-scope paths>
 
 # Opus implemented -> Codex reviews
-powershell -NoProfile -ExecutionPolicy Bypass -File $codex --cwd "C:\path\to\workspace" --sandbox read-only --effort medium --compact --prompt-file $promptFile
+powershell -NoProfile -ExecutionPolicy Bypass -File $codex --cwd "C:\path\to\workspace" --read-only --effort medium --compact --prompt-file $promptFile
 
 # Codex implemented -> Opus reviews
 powershell -NoProfile -ExecutionPolicy Bypass -File $opus --cwd "C:\path\to\workspace" --read-only --effort medium --compact --prompt-file $promptFile
@@ -255,7 +254,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $opus --cwd "C:\path\to\work
 
 ## Live Monitoring & Session ID Reference
 
-- **Session ID**: Both workers (`run_opus_worker` and `run_codex_worker`, `.sh` or `.ps1`) print `[opus-worker] session_id=<id>` or `[codex-worker] session_id=<id>` to stderr on exit.
+- **Session ID & Telemetry**: Both workers (`run_opus_worker` and `run_codex_worker`, `.sh` or `.ps1`) print `[*-worker] session_id=<id>` and `[*-worker] stats: exit=<code> [turns=<N>] duration=<sec>s [in=<tok> cached=<tok> out=<tok>] [cost=$<usd>]` to stderr on exit. Pass `--timeout <sec>` when a hard process deadline (`exit 124` on timeout) is needed.
 - **Raw log**: Both workers print `log=<path>` to stderr at launch. With `--compact`, stdout stays empty until exit, so on a timeout check-in read the last few lines of that file for progress.
 - **Live watch (Opus)**:
   ```bash

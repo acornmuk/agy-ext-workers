@@ -67,36 +67,38 @@ swarm{action:"add", name:"parser",
              the diff summary and the test output to the board when they pass."}
 ```
 
-Leaving `model` off runs native workers (verifiers, researchers, narrator,
-monitor) on your own model. For **coding workers**, use the external Claude Code
-wrapper setup below (Helium Medium wrapper + Claude Opus 5.6 CLI).
+Leaving `model` off runs native workers (verifiers, researchers, monitor) on
+your own model. For **coding workers**, use the external Claude Opus wrapper
+setup below (lightweight AGY wrapper + external Claude Opus CLI).
 
 ### External coding workers (Claude Code Opus)
 
-Delegate code implementation, refactoring, bug fixes, and test writing to
-**Claude Code Opus 5.6** through lightweight AGY wrapper workers, while keeping
-coordination, research, and verification on native AGY workers (cross-model
-verification).
+Delegate code implementation, refactoring, bug fixes, and test writing to the
+external **Claude Opus CLI** (`opus-worker`) through lightweight AGY wrapper
+workers, while keeping coordination, research, and verification on native AGY
+workers (cross-model verification).
 
 1. **Wrapper model & workspace**: Before adding the first coding worker, call
-   `swarm{action:"models"}` once to get the exact model name for **Gemini
-   Helium (Medium)**, and pass that `model` to `swarm{action:"add"}` for
+   `swarm{action:"models"}` once to pick a fast, lightweight available model
+   (e.g. a Flash or Medium-tier model; omit `model` to fall back to your own
+   model if none fits), and pass that `model` to `swarm{action:"add"}` for
    coding workers. Use `workspace:"inherit"` when owned files are strictly
    disjoint with no concurrent build conflict, or `workspace:"share"` when
    workers edit/build concurrently. **Never `kill` a `workspace:"share"` worker
    before landing (merging/applying) its changes into your main workspace**, as
    `kill` deletes the share workspace (`waiting` workers cost zero tokens).
 2. **Opus effort routing**: Choose `--effort` per task:
-   - Simple module / small change: `medium`
-   - Default coding / standard feature or fix: `high`
-   - Hard problem / complex architecture or deep debugging: `max`
+   - Standard module, feature, or fix (default): `medium`
+   - Complex multi-file logic or debugging: `high`
+   - Deep architectural, algorithmic, or concurrency work: `xhigh` or `max`
 3. **Worker brief**: Prepend this one-line instruction to every coding worker's
    `brief` (do not load `references/swarm-opus-worker.md` yourself — it is for coding workers
    only):
-   > `Read ~/.gemini/config/skills/external-swarm/references/swarm-opus-worker.md and follow it (effort: <medium|high|max>).`
+   > `Read ${GEMINI_SKILLS_DIR:-~/.gemini/config/skills}/external-swarm/references/swarm-opus-worker.md and follow it (effort: <medium|high|xhigh|max>).`
 
-   `~` is the user's home directory (`$HOME` on Linux, `%USERPROFILE%` on
-   Windows); expand it to an absolute path if the file tool requires one.
+   If `GEMINI_SKILLS_DIR` is unset, expand `~` (`$HOME` on Linux/macOS,
+   `%USERPROFILE%` on Windows) to an absolute path when the file tool requires
+   one.
 4. **Verifiers & researchers stay native**: Add `verifier` and research workers
    with `model` omitted (your own model) and `workspace:"inherit"` so they
    review diffs and run tests directly (for `workspace:"share"` authors, have
@@ -115,28 +117,9 @@ what it owns, what it must not touch, what it needs to know that it cannot
 easily find, and what "done" looks like. A brief that assumes context the
 worker has not got produces a worker that invents it.
 
-4. **Add a narrator, but only if the `swarm_narrator` skill is in your skill
+4. **Add a monitor, but only if the `swarm_monitor` skill is in your skill
    list.** If it is, always add one, in the same turn that creates the swarm.
-   If it is not, skip this step and ignore everything below about the
-   narrator.
-
-```
-swarm{action:"add", name:"narrator",
-      brief:"You are this swarm's narrator. Never call post_message;
-             your <swarm_worker> posting rules don't apply to you. First load
-             the swarm_narrator skill and follow it."}
-```
-
-Do not load `swarm_narrator` yourself; it is for the narrator only. Leave
-`model` off, so it runs on your model like every worker. Name it `narrator`.
-Killed names cannot be reused, so if the user wants a killed narrator back, add
-`narrator-2` (then `-3`, …) with the same brief. The plugin matches `narrator`
-and `narrator-N`. The relay marker is always `@narrator user feedback:`,
-whatever the narrator's member name (see **The narrator** below).
-
-   **Add a monitor, but only if the `swarm_monitor` skill is in your skill
-   list.** If it is, always add one, in the same turn that creates the swarm.
-   If it is not, skip this and ignore everything below about the monitor.
+   If it is not, skip this step and ignore everything below about the monitor.
 
 ```
 swarm{action:"add", name:"monitor",
@@ -145,7 +128,8 @@ swarm{action:"add", name:"monitor",
 ```
 
 Do not load `swarm_monitor` yourself. Leave `model` off and name it `monitor`;
-a replacement for a killed one is `monitor-2` (then `-3`, …).
+killed names cannot be reused, so a replacement for a killed one is `monitor-2`
+(then `-3`, …).
 
 5. **Show the user the board.** End the reply on the turn that creates the
    swarm with the `open_board` value of your latest `add` or `status` result,
@@ -186,9 +170,8 @@ read_board{since:<the last seq you saw>}
 
 The loop, until the goal is met:
 
-1. `swarm{action:"status"}`. Every `waiting` worker except the narrator and
-   the monitor (`narrator`, `monitor`, and their `-N` replacements) is idle
-   capacity.
+1. `swarm{action:"status"}`. Every `waiting` worker except the monitor
+   (`monitor` and its `-N` replacements) is idle capacity.
 2. Give each one something, **by name**, on the board: what to do, what it
    needs to know, what to post when it is finished (tell workers to start their
    final completion post with `[done]` after the `@mention`, e.g. `@coordinator
@@ -200,30 +183,11 @@ The loop, until the goal is met:
 3. `swarm_wait` for the next post, then `read_board` and judge what came back —
    accept it, send it back, or pass it on.
 4. Add a worker when there is work with nobody on it; kill one that is looping
-   and hand its work to a fresh one (never the narrator or the monitor, unless
-   the user asks).
+   and hand its work to a fresh one (never the monitor, unless the user asks).
 5. Report to the user, and go round again.
 
-If every worker is `waiting` (ignore the narrator and the monitor) and the job
-is not done, nobody is coming: the swarm is waiting on you.
-
-## The narrator
-
-This applies only if you added a narrator (step 4 of **Start it**). The
-narrator (`narrator`, or `narrator-N` for a replacement) maintains the
-user's Overview of the swarm in the Swarm UI. Do not brief it, assign it work,
-or answer it. Kill it only if the user asks.
-
-- **UI feedback.** When the user comments on the Overview, relay it in **one
-  short post**: `@narrator user feedback: <the user's words, verbatim>`. Use
-  `@narrator user feedback (default): …` when they want the change in all their
-  swarms. "The narrator view is broken" counts as UI feedback too. **Write
-  member names without `@`** inside the relayed words. Relay only what the user
-  said; do not paraphrase it or act on it yourself. If a message mixes task
-  instructions and UI feedback, relay only the UI part.
-- **Quota.** If status shows the narrator stuck on quota, switch its model like
-  any worker's with `swarm{action:"model", name:<the narrator's member name>,
-  model:…}`.
+If every worker is `waiting` (ignore the monitor) and the job is not done,
+nobody is coming: the swarm is waiting on you.
 
 ## The monitor
 
@@ -253,19 +217,18 @@ asks.
 - **Do not be the bottleneck.** If workers sit waiting while you divide up the
   work, hand that out too: add a worker whose job is dividing the work and
   briefing the others.
-- **Model choice.** Run native workers (verifiers, researchers, narrator,
-  monitor) on your own model — the one the user chose for this conversation — by
-  leaving `model` off `add`. Run **external coding wrapper workers** on **Gemini
-  Helium (Medium)** (confirmed via `swarm{action:"models"}`) since actual
-  coding intelligence comes from Claude Code Opus 5.6. If the user asks for a
-  different model for any worker, use exactly what they asked for.
-  `swarm{action:"models"}` lists what you can run, `add{model}` pins it, and
-  `swarm{action:"status"}` shows what each worker is running. Do not switch a
-  member's model, or your own, unless the user asks or the current model is out
-  of quota or capacity; say why when you do.
+- **Model choice.** Run native workers (verifiers, researchers, monitor) on
+  your own model — the one the user chose for this conversation — by leaving
+  `model` off `add`. Run **external coding wrapper workers** on a fast,
+  lightweight available model confirmed via `swarm{action:"models"}` (e.g. a
+  Flash or Medium-tier model) since actual coding work runs in the external
+  Claude Opus CLI. If the user asks for a different model for any worker, use
+  exactly what they asked for. `swarm{action:"models"}` lists what you can run,
+  `add{model}` pins it, and `swarm{action:"status"}` shows what each worker is
+  running. Do not switch a member's model, or your own, unless the user asks or
+  the current model is out of quota or capacity; say why when you do.
 - **Stay lean.** Add a worker when work is queued and nobody is free; kill one
-  when there is nothing left for it to pick up (never the narrator or the
-  monitor).
+  when there is nothing left for it to pick up (never the monitor).
 - **Fork when context is already warm.** Pass `fork:"<member>"` (or
   `"coordinator"`) to `add` when a new worker needs the files read, decisions
   made, and reasoning already in that member's conversation instead of starting
@@ -293,7 +256,7 @@ channels: one per work area (`#parser`, `#ui`). Without it, skip this section:
 the board is one channel and everyone sees everything.
 
 - **Everyone is always in `main`.** A member sees `main` plus the channels it
-  is subscribed to; you, the narrator and the monitor see every channel. So
+  is subscribed to; you and the monitor see every channel. So
   channels only help when **area work goes in the area's channel and `main`
   carries only what crosses areas**: your decisions, cross-area asks, final
   results.
@@ -334,15 +297,15 @@ everything else. So:
   `mentions_only:false` wakes for anything in its own channels (and `main`),
   not for other channels' posts.
 - **`@#channel` calls a whole channel.** `@#parser` wakes every member
-  subscribed to `#parser` (and you, the narrator and the monitor), from any
+  subscribed to `#parser` (and you and the monitor), from any
   channel, even ones waiting for mentions only: use it for a cross-area ask
   ("@#parser is the AST stable?") instead of `@all`. `@#main` is refused
   (that is `@all`), and an unknown or archived channel calls nobody.
 - **`@name` is a wakeup doorbell, never a CC.** Every `@mention` wakes that
-  agent and costs it a turn. On peer-to-peer handoffs (`author <-> verifier <->
-  submit-shepherd`), instruct workers to `@mention` only the peer(s) who act
-  next, and to tag `@coordinator` only when the final deliverable is ready, on
-  a blocker or decision, or when no next peer exists.
+  agent and costs it a turn. On peer-to-peer handoffs (`author <-> verifier`),
+  instruct workers to `@mention` only the peer(s) who act next, and to tag
+  `@coordinator` only when the final deliverable is ready, on a blocker or
+  decision, or when no next peer exists.
 
 Naming a worker gets you its attention, not its agreement.
 
